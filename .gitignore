@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Generated data and experiment artifacts
+data/generated/
+data/processed/
+outputs/
+*.parquet
+*.sqlite3
+
+# Frontend
+node_modules/
+dashboard/dist/
+dashboard/build/
+dashboard/.vite/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
