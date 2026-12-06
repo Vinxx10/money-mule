@@ -11,9 +11,13 @@ htmlcov/
 # Generated data and experiment artifacts
 data/generated/
 data/processed/
+data/archive/
 outputs/
 *.parquet
 *.sqlite3
+
+# External research repository kept as a local clone
+/AMLSim/
 
 # Frontend
 node_modules/
@@ -33,3 +37,4 @@ dashboard/.vite/
 .vscode/
 .DS_Store
 Thumbs.db
+.directory
