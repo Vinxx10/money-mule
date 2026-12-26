@@ -18,7 +18,18 @@ FEATURE_COLUMNS = [
     "pagerank", "fan_in_indicator", "fan_out_indicator", "rapid_chain_indicator",
     "circular_indicator", "pass_through_indicator", "account_type_business",
     "tx_count_1h", "tx_count_6h", "unique_counterparties_7d",
+    "max_sender_fan_out_1h", "max_receiver_fan_in_1h",
+    "recent_new_sender_count_1h", "recent_new_receiver_count_1h",
+    "recent_known_sender_fraction_1h", "recent_known_receiver_fraction_1h",
+    "activity_change_1h", "prior_pair_frequency_1h",
 ]
+
+RELATIONSHIP_FEATURES = [
+    "recent_new_sender_count_1h", "recent_new_receiver_count_1h",
+    "recent_known_sender_fraction_1h", "recent_known_receiver_fraction_1h",
+]
+
+ACTIVITY_HISTORY_FEATURES = ["activity_change_1h", "prior_pair_frequency_1h"]
 
 
 def extract_account_features(accounts: pd.DataFrame, transactions: pd.DataFrame, *, cutoff: pd.Timestamp | str | None = None) -> pd.DataFrame:
@@ -113,6 +124,49 @@ def extract_account_features(accounts: pd.DataFrame, transactions: pd.DataFrame,
         recent = tx.loc[tx.timestamp >= origin - pd.Timedelta(hours=hours)]
         counts = pd.concat([recent.sender_id, recent.receiver_id]).value_counts()
         result[f"tx_count_{hours}h"] = result.account_id.map(counts).fillna(0)
+        if hours == 1:
+            recent_1h = recent
+
+    # For an account at the edge of a fan pattern, its own transaction count
+    # may be only one. These features describe the recent activity of the
+    # counterparty it transacted with, without using planted labels or IDs.
+    recent_out_degree = recent_1h.groupby("sender_id").receiver_id.nunique()
+    recent_in_degree = recent_1h.groupby("receiver_id").sender_id.nunique()
+    inbound_pairs = recent_1h[["receiver_id", "sender_id"]].rename(
+        columns={"receiver_id": "account_id", "sender_id": "counterparty_id"}
+    )
+    inbound_pairs["counterparty_fan"] = inbound_pairs.counterparty_id.map(recent_out_degree)
+    sender_fan = inbound_pairs.groupby("account_id").counterparty_fan.max()
+    outbound_pairs = recent_1h[["sender_id", "receiver_id"]].rename(
+        columns={"sender_id": "account_id", "receiver_id": "counterparty_id"}
+    )
+    outbound_pairs["counterparty_fan"] = outbound_pairs.counterparty_id.map(recent_in_degree)
+    receiver_fan = outbound_pairs.groupby("account_id").counterparty_fan.max()
+    result["max_sender_fan_out_1h"] = result.account_id.map(sender_fan).fillna(0)
+    result["max_receiver_fan_in_1h"] = result.account_id.map(receiver_fan).fillna(0)
+    # Compare recent directed relationships with the preceding 30 days,
+    # excluding the current hour from the historical reference.
+    history = tx.loc[(tx.timestamp >= origin - pd.Timedelta(days=30)) &
+                     (tx.timestamp < origin - pd.Timedelta(hours=1)), ["sender_id", "receiver_id"]].drop_duplicates()
+    known_pairs = set(history.itertuples(index=False, name=None))
+    recent_pairs = recent_1h[["sender_id", "receiver_id"]].drop_duplicates().copy()
+    recent_pairs["known"] = [pair in known_pairs for pair in recent_pairs[["sender_id", "receiver_id"]].itertuples(index=False, name=None)]
+    for account_column, direction in (("receiver_id", "sender"), ("sender_id", "receiver")):
+        known = recent_pairs.groupby(account_column).known.agg(["sum", "size"])
+        result[f"recent_new_{direction}_count_1h"] = result.account_id.map(known["size"] - known["sum"]).fillna(0)
+        result[f"recent_known_{direction}_fraction_1h"] = result.account_id.map(known["sum"] / known["size"]).fillna(0)
+    prior = tx.loc[(tx.timestamp >= origin - pd.Timedelta(days=30)) &
+                   (tx.timestamp < origin - pd.Timedelta(hours=1))]
+    prior_counts = pd.concat([prior.sender_id, prior.receiver_id]).value_counts()
+    # Compare the latest hour with the average hourly activity in the prior
+    # 29 days and 23 hours. A smoothing count handles inactive accounts.
+    baseline = result.account_id.map(prior_counts).fillna(0) / (30 * 24 - 1)
+    result["activity_change_1h"] = (result.tx_count_1h + 1) / (baseline + 1)
+    pair_counts = prior.groupby(["sender_id", "receiver_id"]).size().to_dict()
+    recent_pairs["prior_count"] = [pair_counts.get(pair, 0) for pair in recent_pairs[["sender_id", "receiver_id"]].itertuples(index=False, name=None)]
+    sender_counts = recent_pairs.groupby("sender_id").prior_count.sum()
+    receiver_counts = recent_pairs.groupby("receiver_id").prior_count.sum()
+    result["prior_pair_frequency_1h"] = result.account_id.map(sender_counts).fillna(0) + result.account_id.map(receiver_counts).fillna(0)
     recent_week = tx.loc[tx.timestamp >= origin - pd.Timedelta(days=7)]
     counterparties = {}
     for account, group in recent_week.groupby("sender_id"):

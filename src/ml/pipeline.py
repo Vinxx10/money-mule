@@ -13,7 +13,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, average_precision_score, confusion_matrix,
-                             f1_score, precision_score, recall_score)
+                             f1_score, precision_score, recall_score, roc_curve)
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -174,11 +174,11 @@ def grouped_split(features: pd.DataFrame, labels: pd.Series, groups: pd.Series, 
     return {"train": train, "validation": validation, "test": test}
 
 
-def _make_pipeline(estimator, *, scale: bool) -> Pipeline:
+def _make_pipeline(estimator, *, scale: bool, feature_columns: list[str] | None = None) -> Pipeline:
     steps = [("imputer", SimpleImputer(strategy="median"))]
     if scale:
         steps.append(("scale", StandardScaler()))
-    prep = ColumnTransformer([("numeric", Pipeline(steps), FEATURE_COLUMNS)], remainder="drop")
+    prep = ColumnTransformer([("numeric", Pipeline(steps), feature_columns or FEATURE_COLUMNS)], remainder="drop")
     return Pipeline([("preprocess", prep), ("model", estimator)])
 
 
@@ -196,35 +196,34 @@ def _metrics(y_true, probability, threshold: float) -> dict:
 
 
 def _best_threshold(y_true, probability, *, max_false_positive_rate: float = 0.05) -> float:
-    thresholds = np.unique(np.concatenate(([0.05, 0.95], probability)))
-    thresholds = np.unique(np.concatenate((thresholds, [np.nextafter(float(np.max(probability)), np.inf)])))
-    feasible = []
-    for candidate in thresholds:
-        tn, fp, fn, tp = confusion_matrix(y_true, probability >= candidate, labels=[0, 1]).ravel()
-        fpr = fp / (fp + tn) if fp + tn else 0.0
-        recall = tp / (tp + fn) if tp + fn else 0.0
-        if fpr <= max_false_positive_rate:
-            feasible.append((recall, float(candidate)))
-    if feasible:
-        # For ties, use the higher threshold to favor fewer false alarms.
-        return max(feasible, key=lambda item: (item[0], item[1]))[1]
-    # If the validation set cannot meet the requested ceiling, choose its
-    # lowest-FPR operating point and report achieved validation FPR.
-    return max((float(t) for t in thresholds), key=lambda t: -_metrics(y_true, probability, t)["false_positive_rate"])
+    y_values = np.asarray(y_true, dtype=int)
+    scores = np.asarray(probability, dtype=float)
+    if not 0 <= max_false_positive_rate <= 1:
+        raise ValueError("maximum false-positive rate must be between 0 and 1")
+    false_positive, true_positive, thresholds = roc_curve(y_values, scores, drop_intermediate=False)
+    # roc_curve starts with +inf (predict nobody). Replace it with a finite
+    # value just above the largest score so reports remain portable JSON.
+    thresholds[0] = np.nextafter(float(np.max(scores)), np.inf)
+    feasible = np.flatnonzero(false_positive <= max_false_positive_rate)
+    # Choose the highest validation recall under the requested FPR ceiling;
+    # for ties prefer the higher threshold and therefore fewer alerts.
+    best = max(feasible, key=lambda index: (true_positive[index], thresholds[index]))
+    return float(thresholds[best])
 
 
-def train_and_evaluate(features: pd.DataFrame, labels: pd.DataFrame, groups: pd.Series, *, seed: int = 42, threshold: float | None = None, max_false_positive_rate: float = 0.05, fpr_targets: tuple[float, ...] = (0.01, 0.05, 0.10)) -> dict:
+def train_and_evaluate(features: pd.DataFrame, labels: pd.DataFrame, groups: pd.Series, *, seed: int = 42, threshold: float | None = None, max_false_positive_rate: float = 0.05, fpr_targets: tuple[float, ...] = (0.01, 0.05, 0.10), feature_columns: list[str] | None = None) -> dict:
     """Train three classifiers and evaluate once on identical held-out test rows."""
     if "target" not in labels:
         raise ValueError("labels must contain target")
     data = features.merge(labels[["account_id", "target"]], on="account_id", validate="one_to_one")
-    X, y = data[FEATURE_COLUMNS], data.target.astype(int)
+    columns = feature_columns or FEATURE_COLUMNS
+    X, y = data[columns], data.target.astype(int)
     if set(y.unique()) != {0, 1}:
         raise ValueError("training data must contain both account classes")
     split = grouped_split(data, y.reset_index(drop=True), groups, seed=seed)
     models, scores, test_predictions = {}, {}, {}
     for name, estimator in MODEL_TYPES.items():
-        model = _make_pipeline(estimator.__class__(**estimator.get_params()), scale=name == "logistic_regression")
+        model = _make_pipeline(estimator.__class__(**estimator.get_params()), scale=name == "logistic_regression", feature_columns=columns)
         model.set_params(model__random_state=seed) if "random_state" in model.named_steps["model"].get_params() else None
         model.fit(X.iloc[split["train"]], y.iloc[split["train"]])
         valid_prob = model.predict_proba(X.iloc[split["validation"]])[:, 1]
@@ -276,10 +275,11 @@ def load_model(path: str | Path) -> Pipeline:
 
 def model_explanations(model: Pipeline) -> dict:
     estimator = model.named_steps["model"]
+    columns = model.named_steps["preprocess"].transformers[0][2]
     if hasattr(estimator, "feature_importances_"):
-        return dict(sorted(zip(FEATURE_COLUMNS, estimator.feature_importances_), key=lambda pair: -pair[1]))
+        return dict(sorted(zip(columns, estimator.feature_importances_), key=lambda pair: -pair[1]))
     if hasattr(estimator, "coef_"):
-        return dict(zip(FEATURE_COLUMNS, estimator.coef_[0].tolist()))
+        return dict(zip(columns, estimator.coef_[0].tolist()))
     return {}
 
 

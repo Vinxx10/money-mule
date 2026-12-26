@@ -84,7 +84,7 @@ The summary includes total, active, and inactive account counts; transaction and
 
 ## Traditional account ML experiment
 
-The supervised pipeline in `src/ml/` extracts account features from account attributes, transaction amounts/times, and graph topology. It includes incoming/outgoing counts and values, unique counterparties, activity in trailing 1-hour, 6-hour, 1-day, 7-day, and 30-day windows, a 24-hour matched pass-through ratio, account age/type/balance, degrees, degree centrality, PageRank, and topology indicators recalculated from the graph. Planted label columns (`is_suspicious`, `pattern_type`, and `scenario_id`) are excluded from model inputs. The default task is early detection: features and labels use only transactions observed by a fixed action time after the first planted suspicious transfer. `--task beforehand` retains the separate experiment that uses earlier activity to predict suspicious participation after a cutoff.
+The supervised pipeline in `src/ml/` extracts account features from account attributes, transaction amounts/times, and graph topology. It includes incoming/outgoing counts and values, unique counterparties, activity in trailing 1-hour, 6-hour, 1-day, 7-day, and 30-day windows, a 24-hour matched pass-through ratio, account age/type/balance, degrees, degree centrality, PageRank, and topology indicators recalculated from the graph. It also records the largest recent fan-out among senders who paid an account, and the largest recent fan-in among receivers an account paid; these help describe accounts that are one transfer away from a fan hub. Planted label columns (`is_suspicious`, `pattern_type`, and `scenario_id`) are excluded from model inputs. The default task is early detection: features and labels use only transactions observed by a fixed action time after the first planted suspicious transfer. `--task beforehand` retains the separate experiment that uses earlier activity to predict suspicious participation after a cutoff.
 
 The pipeline compares Logistic Regression, a depth-limited Decision Tree, and a bounded Random Forest. Imputation and Logistic Regression scaling are fitted inside sklearn pipelines using training rows only. Models use class weights. Scenario-connected accounts stay together through stratified group splits. By default, validation selects the threshold for maximum recall under a 5% false-positive-rate ceiling; set `--target-fpr` to change the ceiling or `--threshold` to supply a fixed threshold. Test data is not used for threshold choice. `--repeats N` repeats grouped splits with deterministic seeds and reports mean test metrics. Reported metrics include precision, recall, F1, accuracy, confusion matrix, false-positive/negative rates, and average precision.
 
@@ -109,6 +109,28 @@ The FPR ceiling intentionally trades recall for fewer false alarms. Each run rep
 
 The previous future-participation experiment can still be run explicitly with `--task beforehand` and `--feature-fraction 0.7`. It asks a different question and should not be compared directly with early-detection results.
 
+### AMLSim account-label experiment
+
+The bundled AMLSim sample can be used for a separate account-classification experiment:
+
+```bash
+python -m src.ml.amlsim \
+  --archive AMLSim/sample/20K_fanin200cycle200.tgz \
+  --output-dir outputs/ml_amlsim --seed 42 --repeats 3 --target-fpr 0.05
+```
+
+This reads account targets from `nodes.csv` (`isFraud`) and derives account features from the sample transaction history. Since this archive has no scenario IDs, it uses account-stratified splits; accounts from a shared laundering pattern can appear in both train and test. Treat the scores as an exploratory transductive benchmark, not an independent scenario-held-out result. The archived integer transaction step is mapped to one day per step for time-window features because its exact duration is not provided. PageRank, fast-chain, cycle, pass-through, and hourly-window inputs are left constant in this large-graph run. The archive metadata says 1,803 fraud accounts, while `nodes.csv` labels 1,804; the report records and uses the CSV count.
+
+Results, held-out predictions, and trained model files are written to `outputs/ml_amlsim/`. AMLSim scores should not be compared directly with the earlier custom-simulator early-detection scores: the labels, feature set, split design, and prediction task differ.
+
+For a stronger generalization check, evaluate the saved models on the separate cycle-only and fan-in-only archives. This does not retrain models or retune thresholds; both remain those selected using the combined archive's validation split:
+
+```bash
+python -m src.ml.amlsim --output-dir outputs/ml_amlsim --evaluate-external
+```
+
+The cycle-only and fan-in-only archives are used as separate sample-level holdouts. They contain no scenario IDs, so this cannot guarantee isolation of every individual planted scenario. Results are saved in `outputs/ml_amlsim/metrics.json` under `external_archive_test`, with row-level predictions in `external_archive_predictions.csv`. This remains a synthetic account-classification exercise, not evidence of real-world fraud detection performance.
+
 To create a larger, more scenario-diverse early-detection experiment without touching `data/raw/`:
 
 ```bash
@@ -120,6 +142,42 @@ python -m src.ml --accounts data/generated/ml_early/accounts.csv \
   --output-dir outputs/ml_early --detection-delay-minutes 6 \
   --target-fpr 0.05 --repeats 3
 ```
+
+To challenge the model with normal motifs that can also happen quickly, generate a separate hard-negative dataset. The example makes 40% of normal lookalikes rapid, places them near the suspicious-scenario start, and gives them up to six minutes of start-time variation. Existing `ml_early` files remain untouched:
+
+```bash
+python -m simulator.generator --output-dir data/generated/ml_early_hardneg \
+  --accounts 3000 --normal-transactions 30000 --scenarios 120 \
+  --normal-lookalikes 200 --normal-lookalike-fast-fraction 0.4 \
+  --normal-lookalike-fast-interval-minutes 6 \
+  --normal-lookalike-start-day 25 --normal-lookalike-start-jitter-minutes 6 \
+  --seed 42
+python -m src.ml --accounts data/generated/ml_early_hardneg/accounts.csv \
+  --transactions data/generated/ml_early_hardneg/transactions.csv \
+  --output-dir outputs/ml_early_hardneg --task early-detection \
+  --detection-delay-minutes 6 --target-fpr 0.05 --repeats 3
+```
+
+These rapid normal motifs are intentionally difficult negative examples: speed and graph shape alone may not distinguish them from planted suspicious activity. A lower score after adding them can mean the evaluation is more challenging and less dependent on an easy timing difference, rather than that the model code regressed. Compare precision, recall, false-positive rate, false-negative rate, average precision, and scenario-level counts with the original run.
+
+The feature extractor now also includes `max_sender_fan_out_1h` and `max_receiver_fan_in_1h`. They describe whether an account recently transacted with a counterparty that is itself connected to several accounts in the same direction. On the 6-minute hard-negative set, adding these features raised mean Random Forest recall from 70.8% to 99.0%; this gain is specific to that generator setup, where suspicious transfers are 3 minutes apart and rapid normal controls are 6 minutes apart.
+
+To stress-test the model with normal motifs that match both suspicious timing and start time, repeat the generation and training with a 3-minute interval and zero start jitter:
+
+```bash
+python -m simulator.generator --output-dir data/generated/ml_early_ambiguous \
+  --accounts 3000 --normal-transactions 30000 --scenarios 120 \
+  --normal-lookalikes 200 --normal-lookalike-fast-fraction 0.4 \
+  --normal-lookalike-fast-interval-minutes 3 \
+  --normal-lookalike-start-day 25 --normal-lookalike-start-jitter-minutes 0 \
+  --seed 42
+python -m src.ml --accounts data/generated/ml_early_ambiguous/accounts.csv \
+  --transactions data/generated/ml_early_ambiguous/transactions.csv \
+  --output-dir outputs/ml_early_ambiguous --task early-detection \
+  --detection-delay-minutes 6 --target-fpr 0.05 --repeats 3
+```
+
+In this exact-match stress test, the Random Forest's mean recall was 40.3%, precision 65.8%, and false-positive rate 4.0%. Rapid normal motifs had the same visible shapes, timing, and start as suspicious motifs, so the transactions alone often do not reveal the simulator's hidden label. This is an intentional ambiguity check: it prevents the easier 6-minute-control result from being mistaken for robust detection quality. The relevant result files are kept separately under `outputs/ml_early_hardneg`, `outputs/ml_early_hardneg_v2`, `outputs/ml_early_equaltempo`, and `outputs/ml_early_ambiguous`.
 
 Threshold alternatives are compared using validation data only. The test metrics shown for those alternatives are diagnostic; use the chosen validation threshold for final test reporting. More lookalike scenarios improve hard-negative coverage, while feature changes can help detect activity bursts. Neither guarantees better accuracy or recall, and results should be judged using precision, recall, false-positive/negative rates, average precision, and scenario-level coverage rather than accuracy alone.
 
@@ -187,6 +245,29 @@ pytest
 ```
 
 The React dashboard will be initialized in a later phase.
+
+## Relationship history experiment
+
+The optional generator adds ordinary historical payments between some motif counterparties. The default probabilities are 70% for normal edges and 25% for suspicious edges. Both classes can have established or new relationships. These probabilities are synthetic assumptions and can be changed with `--normal-relationship-probability` and `--suspicious-relationship-probability`.
+
+The four relationship features count recent new senders and receivers and measure the fraction of known counterparties. A relationship is known if the same directed pair had a payment during the previous 30 days, excluding the latest hour. Only transactions available by the cutoff are used.
+
+```bash
+python -m simulator.generator --output-dir data/generated/ml_relationships \
+  --accounts 3000 --normal-transactions 30000 --scenarios 120 \
+  --normal-lookalikes 200 --normal-lookalike-fast-fraction 0.4 \
+  --normal-lookalike-fast-interval-minutes 3 \
+  --normal-lookalike-start-day 25 --normal-lookalike-start-jitter-minutes 0 \
+  --relationship-history --seed 42
+python -m src.ml --accounts data/generated/ml_relationships/accounts.csv \
+  --transactions data/generated/ml_relationships/transactions.csv \
+  --output-dir outputs/ml_relationships_baseline --without-relationship-features --repeats 3
+python -m src.ml --accounts data/generated/ml_relationships/accounts.csv \
+  --transactions data/generated/ml_relationships/transactions.csv \
+  --output-dir outputs/ml_relationships --repeats 3
+```
+
+Across three scenario splits, Random Forest recall increased from 56.3% to 74.3%, precision from 66.0% to 71.8%, and the false-positive rate changed from 5.7% to 5.6%. Logistic Regression reached 74.7% recall with the features. Both runs use the same history records. These results depend on the simulator's relationship probabilities and require validation on independent data.
 
 ## Principles
 

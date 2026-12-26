@@ -10,7 +10,7 @@ import numpy as np
 from graph.builder import build_graph, load_graph_data
 from src.detection.detector import detect_patterns
 from src.detection.rules import DetectionRules
-from .features import FEATURE_COLUMNS, extract_account_features
+from .features import FEATURE_COLUMNS, RELATIONSHIP_FEATURES, extract_account_features
 from .pipeline import (future_account_labels, observed_account_labels, scenario_groups,
                        select_temporal_cutoff, select_detection_cutoff, train_and_evaluate,
                        predict_accounts, save_model, model_explanations, compare_rule_findings)
@@ -30,6 +30,7 @@ def main() -> None:
                         help="Score after suspicious activity begins, or predict later participation from earlier activity")
     parser.add_argument("--detection-delay-minutes", type=int, default=6,
                         help="For early detection, minutes after the first suspicious transfer before scoring")
+    parser.add_argument("--without-relationship-features", action="store_true", help="Compare against the same data without relationship history features")
     args = parser.parse_args()
     accounts, transactions = load_graph_data(args.accounts, args.transactions)
     if args.task == "early-detection":
@@ -41,8 +42,9 @@ def main() -> None:
         labels = future_account_labels(accounts, transactions, cutoff)
         groups = scenario_groups(accounts, transactions, cutoff=cutoff)
     features = extract_account_features(accounts, transactions, cutoff=cutoff)
+    columns = [column for column in FEATURE_COLUMNS if not args.without_relationship_features or column not in RELATIONSHIP_FEATURES]
     try:
-        results = [train_and_evaluate(features, labels, groups, seed=args.seed + offset, threshold=args.threshold, max_false_positive_rate=args.target_fpr) for offset in range(args.repeats)]
+        results = [train_and_evaluate(features, labels, groups, seed=args.seed + offset, threshold=args.threshold, max_false_positive_rate=args.target_fpr, feature_columns=columns) for offset in range(args.repeats)]
     except ValueError as error:
         raise SystemExit(f"Cannot run leakage-safe model evaluation on this dataset: {error}. Generate more independent labeled scenarios or use controlled fixtures.") from error
     output = Path(args.output_dir); output.mkdir(parents=True, exist_ok=True)
@@ -52,6 +54,7 @@ def main() -> None:
                "temporal_cutoff": cutoff.isoformat(), "feature_fraction": args.feature_fraction,
                "repeated_evaluation": {"seeds": [args.seed + i for i in range(args.repeats)], "mean_test_metrics": {}, "std_test_metrics": {}},
                "pattern_metrics": {}}
+    summary["feature_columns"] = columns
     for model_name in result["scores"]:
         metric_names = result["scores"][model_name]["test_metrics"]
         numeric_keys = [key for key, value in metric_names.items() if isinstance(value, (int, float))]
